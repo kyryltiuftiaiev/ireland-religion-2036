@@ -1,0 +1,562 @@
+---
+title: "Religion in the Netherlands: believing, belonging and practice by birth cohort and wave (1981–2022)"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 9, fig.height = 5.5, dpi = 120)
+```
+
+# What this notebook does
+
+The notebook calculates three dimensions of religiosity in the Netherlands (**believing**, **belonging**, **practice**) for each survey wave, each birth cohort, and each "cohort × wave" combination. It uses three data files:
+
+| File | Contents | Waves for the Netherlands |
+|---|---|---|
+| `ZA7503_v3-0-0.sav` | EVS Trend File 1981–2017 (GESIS) | 1981, 1990, 1999, 2008, 2017 |
+| `WV6_Data_Netherlands_Csv_v20221117.csv` | World Values Survey, wave 6 | 2012 |
+| `WVS_Wave_7_Netherlands_CsvText_v5.1.csv` | World Values Survey, wave 7 | 2022 |
+
+Together this gives **7 data points over 41 years**. The 2036 forecast and the back-cast are **not** done here, but at the end the cleaned data are saved in a format that is convenient for the next stages.
+
+**How to run:** put the three data files in a `data/` folder next to this `.Rmd`, open it in RStudio and click **Knit** (or run the chunks one by one with *Run All*).
+
+# Block 1. Packages and settings
+
+```{r packages}
+# Install packages (needed only once; uncomment if you don't have them yet):
+# install.packages(c("haven", "dplyr", "tidyr", "readr", "ggplot2", "knitr"))
+
+library(haven)    # reading SPSS files (.sav)
+library(dplyr)    # filtering, creating variables, grouping
+library(tidyr)    # reshaping tables (wide <-> long format)
+library(readr)    # reading CSV files and writing results
+library(ggplot2)  # charts
+library(knitr)    # nice tables in the report (kable)
+
+# File paths (relative to the folder where this .Rmd is stored)
+path_evs  <- "data/ZA7503_v3-0-0.sav"
+path_wvs6 <- "data/WV6_Data_Netherlands_Csv_v20221117.csv"
+path_wvs7 <- "data/WVS_Wave_7_Netherlands_CsvText_v5.1.csv"
+
+# Thresholds for flagging groups with few respondents
+n_unreliable <- 50    # fewer than 50 valid answers: result is unreliable
+n_caution    <- 100   # 50–99: interpret with caution
+
+dir.create("output", showWarnings = FALSE)  # tables and charts will be saved here
+```
+
+**What this block does.** Loads the packages, sets the file paths, and defines the thresholds for "small groups".
+
+**How it works.** `library()` loads a package into the current R session. The paths are stored in variables, so if your files live somewhere else, you only need to change these three lines. `dir.create()` creates the `output/` folder; `showWarnings = FALSE` suppresses the warning if the folder already exists.
+
+# Block 2. Variables in the datasets
+
+Variable names were taken from the codebooks (ZA7503 Variable Report, WVS6 and WVS7 documentation) and checked directly in the files.
+
+| What we need | EVS Trend (ZA7503) | WVS6 (2012) | WVS7 (2022) |
+|---|---|---|---|
+| Country | `S003` (ISO code; Netherlands = 528) | `V2` (= 528) | `B_COUNTRY` (in the text CSV: "Netherlands") |
+| Wave | `S002EVS` (1–5) | file = wave 6 | file = wave 7 |
+| Survey year | `S020` | `V262` | `A_YEAR` |
+| Year of birth | `X002` | `V241` | `Q261` |
+| Age | `X003` | `V242` | `Q262` |
+| **Believing**: "Do you believe in God?" | `F050` (1 = yes, 0 = no) | `V148` (1 = yes, 2 = no) | `Q165` ("Yes"/"No") |
+| **Belonging**: "Do you belong to a religious denomination?" | `F024` (1 = yes, 0 = no) | `V144` (denomination; code 100000020 = "None") | `Q289` (denomination or "Do not belong to a denomination") |
+| **Practice**: frequency of attending religious services | `F028` (scale 1–8) | `V145` (scale 1–7) | `Q171` (text categories) |
+| Mode of data collection | `mode` | — (per documentation: LISS online panel) | `Q_MODE` |
+| Weight | `S017` | no weight variable in the file | `W_WEIGHT` = "No weighting" |
+
+**Special missing-value codes.** In EVS and WVS6, negative values mean missing: −1 "don't know", −2 "no answer", −3 "not applicable", −4 "not asked", −5 "other missing". In the WVS7 text CSV the same missing values are written out as words ("Don't know", "No answer", "Other missing; …").
+
+# Block 3. Loading the EVS data and filtering by country
+
+```{r load-evs}
+# Read only the columns we need (col_select), because the file is large (~227 MB).
+# encoding = "latin1" is required: otherwise the file fails to load because of label encoding.
+# user_na = TRUE keeps the special codes (-1, -2 ...) as they are, so we can see
+# the share of "don't know" answers and decide ourselves what to do with them.
+evs_raw <- read_sav(path_evs,
+                    encoding   = "latin1",
+                    user_na    = TRUE,
+                    col_select = c(S002EVS, S003, S020, X002, X003,
+                                   F050, F024, F028, S017, mode))
+
+# Keep only the Netherlands (ISO code 528)
+evs_nl <- evs_raw %>%
+  filter(S003 == 528)
+
+# Number of respondents in each wave
+table(evs_nl$S020)
+```
+
+**What this block does.** Loads the EVS data and keeps only respondents from the Netherlands.
+
+**How the functions work.** `read_sav()` from the `haven` package reads SPSS files. Labelled variables become the `haven_labelled` type: a number plus a text label. `filter()` keeps the rows where the condition is true. The `%>%` operator ("pipe") passes the result on its left as the first argument of the function on its right, so `evs_raw %>% filter(...)` means the same as `filter(evs_raw, ...)`. `table()` counts observations for each value of a variable.
+
+# Block 4. Loading WVS6 (2012) and WVS7 (2022)
+
+```{r load-wvs}
+# IMPORTANT: in both CSV files the header row has 1 field fewer than the data rows
+# (an extra empty delimiter at the end of each line). readr::read_delim aligns columns
+# from the left and simply drops the last extra field, so the data are read correctly.
+# Base R's read.csv() SHIFTS every column by one in this situation,
+# which is why we use read_delim().
+
+wvs6 <- read_delim(path_wvs6, delim = ";", show_col_types = FALSE)
+wvs7 <- read_delim(path_wvs7, delim = ";", show_col_types = FALSE)
+
+# In WVS7 the column names look like "Q165 Believe in: God".
+# Keep only the code before the first space: "Q165".
+names(wvs7) <- sub(" .*", "", names(wvs7))
+
+# Check that the files contain the Netherlands and the expected year
+table(wvs6$V2, wvs6$V262)
+table(wvs7$B_COUNTRY, wvs7$A_YEAR)
+```
+
+**What this block does.** Reads the two WVS CSV files and tidies the WVS7 column names.
+
+**How the functions work.** `read_delim(delim = ";")` reads a text file whose fields are separated by semicolons. A warning "391 columns, expected 390" appears while reading. We checked: the extra field is at the end of the line, so the data are not shifted. `sub(" .*", "", x)` replaces everything from the first space to the end of the string with nothing (`.*` in a regular expression means "any characters"). No country filter is needed here: both files already contain only the Netherlands, and `table()` confirms this.
+
+# Block 5. Harmonisation: the same variables for every wave
+
+The goal of this block is to bring the three different sources into one format with these columns:
+`source, wave, year, mode, birth_year, weight, believing, belonging, practice` (+ "don't know" flags).
+For the three dimensions we use the coding **1 = yes, 0 = no, NA = no valid answer**.
+
+```{r harmonise-evs}
+# Helper function: turns special negative codes into NA
+clean_negative <- function(x) {
+  x <- as.numeric(x)        # drop the haven labels, keep the number
+  ifelse(x < 0, NA, x)      # all negative codes -> NA
+}
+
+evs_h <- evs_nl %>%
+  mutate(
+    source     = "EVS",
+    wave       = paste0("EVS", as.numeric(S002EVS)),
+    year       = as.numeric(S020),
+    mode       = as.character(as_factor(mode)),
+    birth_year = clean_negative(X002),   # 1937 in 2017 means "1937 and earlier": does not affect the cohorts
+    weight     = as.numeric(S017),
+
+    # "Don't know" flag for the comparability check (code -1)
+    dk_believing = as.numeric(F050) == -1,
+
+    # Believing: F050 1 = yes, 0 = no
+    believing = clean_negative(F050),
+
+    # Belonging: F024 1 = yes, 0 = no
+    belonging = clean_negative(F024),
+
+    # Practice: F028 1 = more than once a week, 2 = once a week, 3 = once a month
+    #           4-8 = less often. "At least once a month" = codes 1-3.
+    practice = case_when(
+      clean_negative(F028) %in% 1:3 ~ 1,
+      clean_negative(F028) %in% 4:8 ~ 0,
+      TRUE                          ~ NA_real_
+    )
+  ) %>%
+  # In 2008 some cases have weight 0 ("dropped by weighting"): exclude them
+  filter(weight > 0) %>%
+  select(source, wave, year, mode, birth_year, weight,
+         believing, belonging, practice, dk_believing)
+```
+
+```{r harmonise-wvs6}
+wvs6_h <- wvs6 %>%
+  mutate(
+    source     = "WVS",
+    wave       = "WVS6",
+    year       = V262,
+    mode       = "CAWI (LISS online panel)",   # per the WV6_Results Netherlands 2012 documentation
+    birth_year = ifelse(V241 < 0, NA, V241),
+    weight     = 1,                            # the file has no weight variable (see Block 6)
+
+    dk_believing = V148 == -1,
+
+    # V148: 1 = yes, 2 = no
+    believing = case_when(V148 == 1 ~ 1, V148 == 2 ~ 0, TRUE ~ NA_real_),
+
+    # V144: code 100000020 = "None" (does not belong). Checked against the official
+    # WV6_Results table: "None" = 63.6% = 1209 of 1902, which is exactly how many times
+    # code 100000020 appears in the file. Negative = missing, all others = denominations.
+    belonging = case_when(
+      V144 < 0          ~ NA_real_,
+      V144 == 100000020 ~ 0,
+      TRUE              ~ 1
+    ),
+
+    # V145: 1 = more than once a week, 2 = once a week, 3 = once a month,
+    #       4-7 = less often
+    practice = case_when(V145 %in% 1:3 ~ 1, V145 %in% 4:7 ~ 0, TRUE ~ NA_real_)
+  ) %>%
+  select(source, wave, year, mode, birth_year, weight,
+         believing, belonging, practice, dk_believing)
+```
+
+```{r harmonise-wvs7}
+# Category values are taken from the file itself (text CSV)
+monthly_or_more <- c("More than once a week", "Once a week", "Once a month")
+less_often      <- c("Only on special holy days", "Once a year",
+                     "Less often", "Never, practically never")
+no_religion     <- "Do not belong to a denomination{No religion}"
+denominations   <- c("Catholic (Roman/Greek/etc)", "Protestant", "Muslim",
+                     "Hindu", "Buddhist", "Jew", "Other")
+
+wvs7_h <- wvs7 %>%
+  mutate(
+    source     = "WVS",
+    wave       = "WVS7",
+    year       = A_YEAR,
+    mode       = Q_MODE,
+    birth_year = suppressWarnings(as.numeric(Q261)),
+    weight     = 1,                # W_WEIGHT = "No weighting" for all respondents
+
+    dk_believing = grepl("^Don.t know", Q165),
+
+    believing = case_when(Q165 == "Yes" ~ 1, Q165 == "No" ~ 0, TRUE ~ NA_real_),
+    belonging = case_when(Q289 == no_religion ~ 0,
+                          Q289 %in% denominations ~ 1,
+                          TRUE ~ NA_real_),
+    practice  = case_when(Q171 %in% monthly_or_more ~ 1,
+                          Q171 %in% less_often ~ 0,
+                          TRUE ~ NA_real_)
+  ) %>%
+  select(source, wave, year, mode, birth_year, weight,
+         believing, belonging, practice, dk_believing)
+```
+
+```{r combine}
+# Stack the three sources into one table (one below the other)
+nl <- bind_rows(evs_h, wvs6_h, wvs7_h)
+
+# Birth cohorts: the grouping proposed in the assignment
+nl <- nl %>%
+  mutate(
+    cohort = case_when(
+      birth_year <  1940 ~ "before 1940",
+      birth_year <= 1959 ~ "1940–1959",
+      birth_year <= 1979 ~ "1960–1979",
+      birth_year <= 1999 ~ "1980–1999",
+      birth_year <= 2019 ~ "2000–2019"
+    ),
+    cohort = factor(cohort, levels = c("before 1940", "1940–1959", "1960–1979",
+                                       "1980–1999", "2000–2019")),
+    # Additionally: 10-year cohorts (will be useful for the forecast)
+    birth_decade = floor(birth_year / 10) * 10,
+    # Wave label for charts and tables
+    wave_label = paste0(year, " (", wave, ")")
+  ) %>%
+  filter(!is.na(cohort))   # without a year of birth a respondent cannot be assigned to a cohort
+
+# Number of people in each "cohort × year" cell
+table(nl$cohort, nl$year)
+```
+
+**What these blocks do.** Each source is recoded into the same variables, and then all three are combined into one table, `nl`.
+
+**How the functions work.**
+- `mutate()` creates new variables or changes existing ones.
+- `case_when()` is an "if… then…" for several conditions: it checks the conditions in order and returns the value of the first true one. The line `TRUE ~ NA_real_` means "in every other case — missing".
+- `%in%` checks whether a value is in a list (`3 %in% 1:3` gives `TRUE`).
+- `as_factor()` turns a labelled numeric code into the text of its label.
+- `bind_rows()` stacks tables on top of each other; columns are matched by name.
+- `floor(x / 10) * 10` rounds the year of birth down to the decade (1967 → 1960).
+
+**Does the proposed cohort split work?** Broadly yes, with one exception. The **2000–2019** cohort appears only in 2022 and contains just a few dozen people (respondents were 18+, i.e. born before 2004). It is therefore **automatically flagged as unreliable** (see Block 7). Keeping it separate is still useful: it is the first data point for the youngest generation. An alternative for analysis is to merge 1980–1999 and 2000–2019 into one "1980+" cohort. For the forecast, 10-year cohorts (`birth_decade`) are better, because 20-year groups are too coarse.
+
+# Block 6. Checking comparability across waves
+
+```{r comparability}
+comparability <- nl %>%
+  group_by(year, wave, mode) %>%
+  summarise(
+    n_total             = n(),
+    dk_believing_pct    = round(100 * mean(dk_believing, na.rm = TRUE), 1),
+    valid_believing_pct = round(100 * mean(!is.na(believing)), 1),
+    valid_belonging_pct = round(100 * mean(!is.na(belonging)), 1),
+    valid_practice_pct  = round(100 * mean(!is.na(practice)), 1),
+    .groups = "drop"
+  ) %>%
+  arrange(year)
+
+kable(comparability,
+      col.names = c("Year", "Wave", "Mode", "N",
+                    "\"Don't know\" about God, %", "Valid: believing, %",
+                    "Valid: belonging, %", "Valid: practice, %"))
+```
+
+**What this block does.** For each wave it shows the mode of data collection, the share of "don't know" answers to the question about God, and the share of valid answers for each indicator.
+
+**How the functions work.** `group_by()` splits the table into groups, and `summarise()` computes one summary per group. `mean()` of a logical variable (`TRUE`/`FALSE`) gives the share of `TRUE`. `.groups = "drop"` removes the grouping after the calculation.
+
+**What to keep in mind when comparing waves.**
+
+1. **The mode of data collection changed.** In 1981–2008 these were face-to-face interviews; in 2012 the LISS online panel; in 2017 mixed mode (partly face-to-face, partly online); in 2022 online only. People are less inclined to give "socially desirable" answers online (for example, overstating church attendance). So part of the decline after 2008 may be a mode effect rather than real change. The `mode` variable is kept so this effect can be estimated at the forecasting stage (in 2017 both modes were used in parallel).
+2. **"Don't know" about God.** In the WVS7 online questionnaire the "don't know" option was shown explicitly, so there are many more such answers. We calculate percentages only from valid "yes/no" answers, so people who said "don't know" are excluded from the denominator. Because of this, believing in 2022 may look slightly higher than if "don't know" were counted as "no".
+3. **Question wording.** The question on belief in God is the same in all waves. The attendance questions share the same top three categories ("more than once a week", "once a week", "once a month"), so the "at least once a month" indicator is comparable. Belonging is measured in EVS with a "yes/no" question, and in WVS through a list of denominations with a "do not belong" option. The meaning is the same, but the format differs.
+4. **Weights.** For EVS the weight `S017` is used (adjusting for sex, age, etc.). WVS7 has no weighting by design ("No weighting"). The WVS6 file has no weight, even though, according to the documentation, an extra sample of immigrants was added. So 2012 is calculated unweighted and may slightly underestimate overall religiosity because non-Christian immigrants are over-represented. We flag this as a limitation.
+
+# Block 7. Calculating the three dimensions
+
+```{r functions}
+# Function: weighted percentage of "yes" (1) among valid answers (0/1)
+weighted_pct <- function(x, w) {
+  ok <- !is.na(x)                       # valid answers only
+  100 * sum(x[ok] * w[ok]) / sum(w[ok])
+}
+
+# Function: reliability flag based on the number of valid answers
+reliability <- function(n) {
+  case_when(n < n_unreliable ~ "unreliable (n<50)",
+            n < n_caution    ~ "caution (n<100)",
+            TRUE             ~ "")
+}
+
+# One function for all three tables: we pass it the grouping variables
+compute_dims <- function(data, ...) {
+  data %>%
+    group_by(...) %>%
+    summarise(
+      sample_size  = n(),
+      n_believing  = sum(!is.na(believing)),
+      n_belonging  = sum(!is.na(belonging)),
+      n_practice   = sum(!is.na(practice)),
+      believing    = weighted_pct(believing, weight),
+      belonging    = weighted_pct(belonging, weight),
+      practice     = weighted_pct(practice,  weight),
+      .groups = "drop"
+    ) %>%
+    mutate(
+      min_n = pmin(n_believing, n_belonging, n_practice),
+      flag  = reliability(min_n)
+    )
+}
+```
+
+**How the functions work.** `weighted_pct()` adds up the weights of those who answered "yes", divides by the sum of the weights of all valid answers, and multiplies by 100. When all weights equal 1, this is an ordinary percentage. `...` ("dots") passes any variables we specify to `group_by()`, so one function serves all three tables. `pmin()` takes the smallest value across several columns in each row: reliability is judged by the weakest indicator.
+
+## 7.1 By wave
+
+```{r by-wave}
+by_wave <- compute_dims(nl, wave, year, source) %>% arrange(year)
+
+kable(by_wave %>% select(wave, year, sample_size, believing, belonging, practice),
+      digits = 1,
+      col.names = c("Wave", "Year", "Sample size",
+                    "Believing (%)", "Belonging (%)", "Practice (%)"))
+```
+
+Separately for 2017, when face-to-face and online interviews ran in parallel, we show results by mode. This is a first, simple check of the mode effect:
+
+```{r mode-2017}
+mode_2017 <- compute_dims(filter(nl, year == 2017), mode)
+
+kable(mode_2017 %>% select(mode, sample_size, believing, belonging, practice),
+      digits = 1,
+      col.names = c("Mode (2017)", "Sample size",
+                    "Believing (%)", "Belonging (%)", "Practice (%)"))
+```
+
+*Caveat:* in 2017 people were not randomly assigned to the face-to-face or online group, so the groups may also differ in age and other characteristics. This is an indication, not a precise estimate of the mode effect.
+
+## 7.2 By cohort (all waves pooled)
+
+```{r by-cohort}
+by_cohort <- compute_dims(nl, cohort)
+
+kable(by_cohort %>% select(cohort, sample_size, believing, belonging, practice, flag),
+      digits = 1,
+      col.names = c("Birth cohort", "Sample size", "Believing (%)",
+                    "Belonging (%)", "Practice (%)", "Reliability"))
+```
+
+*Note:* in this table the cohorts are mixed with different observation years. For example, the "before 1940" cohort was surveyed mostly in the 1980s–1990s, while "1980–1999" was surveyed after 2008. So it shows an overall profile, not a clean "comparison of generations at one point in time". Table 7.3 gives a cleaner comparison.
+
+## 7.3 Summary table: cohort × wave
+
+```{r summary-table}
+summary_table <- compute_dims(nl, wave, year, cohort) %>%
+  arrange(year, cohort) %>%
+  transmute(
+    Wave              = wave,
+    Year              = year,
+    `Birth cohort`    = cohort,
+    `Sample size`     = sample_size,
+    `Believing (%)`   = round(believing, 1),
+    `Belonging (%)`   = round(belonging, 1),
+    `Practice (%)`    = round(practice, 1),
+    `n (believing)`   = n_believing,
+    `n (belonging)`   = n_belonging,
+    `n (practice)`    = n_practice,
+    `Reliability`     = flag
+  )
+
+kable(summary_table)
+```
+
+**What this block does.** Calculates the three dimensions for each wave, each cohort, and each "cohort × wave" pair. The `n (...)` columns show how many valid answers lie behind each percentage. The "Reliability" column flags small groups.
+
+**How the functions work.** `transmute()` works like `mutate()` but keeps only the listed columns. Backticks `` ` `` allow spaces and brackets in column names. `round(x, 1)` rounds to one decimal place.
+
+# Block 8. Saving results for the next stages
+
+```{r save}
+# 1) Cleaned microdata (one row = one respondent) — the basis for the forecast and back-cast
+write_csv(nl, "output/nl_harmonised_microdata.csv")
+saveRDS(nl, "output/nl_harmonised_microdata.rds")
+
+# 2) Summary tables
+write_csv(summary_table, "output/summary_cohort_by_wave.csv")
+write_csv(by_wave,       "output/summary_by_wave.csv")
+write_csv(by_cohort,     "output/summary_by_cohort.csv")
+
+# 3) "Long" format: one row = wave × cohort × dimension, with a standard error.
+#    This format is the most convenient for modelling trends and forecasting.
+results_long <- compute_dims(nl, wave, year, cohort) %>%
+  pivot_longer(c(believing, belonging, practice),
+               names_to = "dimension", values_to = "pct") %>%
+  mutate(
+    n  = case_when(dimension == "believing" ~ n_believing,
+                   dimension == "belonging" ~ n_belonging,
+                   dimension == "practice"  ~ n_practice),
+    se = 100 * sqrt((pct / 100) * (1 - pct / 100) / n)  # standard error of a proportion
+  ) %>%
+  select(wave, year, cohort, dimension, pct, se, n, flag)
+
+write_csv(results_long, "output/results_long.csv")
+
+# 4) Separately: 2017 by cohort and mode (to estimate the mode effect later)
+write_csv(compute_dims(filter(nl, year == 2017), mode, cohort),
+          "output/mode_2017_by_cohort.csv")
+```
+
+**What this block does.** Saves the results to files. `nl_harmonised_microdata` holds all respondents in a single format, including `birth_decade` and `mode`; the back-cast and forecast will start from it. `results_long.csv` holds the aggregated percentages with standard errors, from which the forecast ranges will later be built.
+
+**How the functions work.** `write_csv()` writes a table to CSV, and `saveRDS()` writes it in R's own format, which preserves data types (for example, the level order of the `cohort` factor). `pivot_longer()` turns three columns (`believing`, `belonging`, `practice`) into two: the dimension name and its value. The standard error of a proportion is calculated as √(p(1−p)/n).
+
+# Block 9. Charts
+
+```{r plot-waves}
+# Chart 1. Trends in the three dimensions by wave
+plot_waves <- by_wave %>%
+  pivot_longer(c(believing, belonging, practice),
+               names_to = "dimension", values_to = "pct") %>%
+  ggplot(aes(x = year, y = pct, colour = dimension)) +
+  # grey area: years when the survey was conducted (fully or partly) online
+  annotate("rect", xmin = 2010, xmax = 2024, ymin = -Inf, ymax = Inf,
+           alpha = 0.08) +
+  annotate("text", x = 2017, y = 97, label = "online / mixed mode",
+           size = 3.2, colour = "grey35") +
+  geom_line(linewidth = 1) +
+  geom_point(aes(shape = source), size = 3) +
+  scale_y_continuous(limits = c(0, 100)) +
+  scale_x_continuous(breaks = by_wave$year) +
+  labs(title = "Netherlands: believing, belonging and practice, 1981–2022",
+       x = "Survey year", y = "% (weighted, of valid answers)",
+       colour = "Dimension", shape = "Source",
+       caption = "Sources: EVS Trend File 1981–2017 (ZA7503), WVS6 2012, WVS7 2022") +
+  theme_minimal()
+
+plot_waves
+ggsave("output/plot1_by_wave.png", plot_waves, width = 9, height = 5.5, dpi = 150)
+```
+
+```{r plot-cohorts}
+# Chart 2. Differences between cohorts (all waves pooled)
+plot_cohorts <- by_cohort %>%
+  pivot_longer(c(believing, belonging, practice),
+               names_to = "dimension", values_to = "pct") %>%
+  ggplot(aes(x = cohort, y = pct, fill = dimension)) +
+  geom_col(position = "dodge") +
+  geom_text(aes(label = round(pct)), position = position_dodge(width = 0.9),
+            vjust = -0.4, size = 3) +
+  scale_y_continuous(limits = c(0, 100)) +
+  labs(title = "Differences between birth cohorts (all waves pooled)",
+       subtitle = "The 2000–2019 cohort comes from 2022 only and has a very small sample",
+       x = "Birth cohort", y = "%", fill = "Dimension") +
+  theme_minimal()
+
+plot_cohorts
+ggsave("output/plot2_by_cohort.png", plot_cohorts, width = 9, height = 5.5, dpi = 150)
+```
+
+```{r plot-cohort-time, fig.height=6.5}
+# Chart 3. Change in each dimension over time for different cohorts
+plot_cohort_time <- results_long %>%
+  mutate(reliable = n >= n_caution) %>%
+  ggplot(aes(x = year, y = pct, colour = cohort, group = cohort)) +
+  geom_line(linewidth = 0.9) +
+  # filled point = n ≥ 100; hollow point = small group
+  geom_point(aes(shape = reliable), size = 2.6) +
+  scale_shape_manual(values = c(`TRUE` = 16, `FALSE` = 1),
+                     labels = c(`TRUE` = "n ≥ 100", `FALSE` = "n < 100 (caution)")) +
+  facet_wrap(~ dimension, ncol = 3) +
+  scale_y_continuous(limits = c(0, 100)) +
+  labs(title = "Each dimension over time, by birth cohort",
+       x = "Survey year", y = "%", colour = "Cohort", shape = "Group size") +
+  theme_minimal() +
+  theme(legend.position = "bottom", legend.box = "vertical")
+
+plot_cohort_time
+ggsave("output/plot3_cohort_by_time.png", plot_cohort_time, width = 11, height = 6.5, dpi = 150)
+```
+
+**What these blocks do.** Build three charts and save them to `output/`.
+
+**How ggplot2 works.** A chart is built in layers joined with `+`. `ggplot(aes(...))` sets which variable goes on the x-axis, which on the y-axis, and which determines colour. `geom_line()` and `geom_point()` draw lines and points; `geom_col()` draws bars. `facet_wrap(~ dimension)` splits the chart into a separate panel for each dimension. `annotate()` adds the grey area and its label. `labs()` sets titles and axis labels, and `ggsave()` saves the chart to a file.
+
+# Block 10. Brief sociological interpretation
+
+Two additional calculations that the interpretation relies on:
+
+```{r interpretation-checks}
+# (a) Overlap of believing and belonging: who believes without belonging, and vice versa
+overlap <- nl %>%
+  filter(!is.na(believing), !is.na(belonging)) %>%
+  group_by(year) %>%
+  summarise(
+    `Believes, does not belong (%)`        = 100 * weighted.mean(believing == 1 & belonging == 0, weight),
+    `Belongs, does not believe (%)`        = 100 * weighted.mean(believing == 0 & belonging == 1, weight),
+    `Non-believers among members (%)` =
+      100 * weighted.mean(believing[belonging == 1] == 0, weight[belonging == 1]),
+    .groups = "drop"
+  )
+kable(overlap, digits = 1)
+
+# (b) Sensitivity of believing to "don't know": what if "don't know" counts as "no"
+dk_sensitivity <- nl %>%
+  group_by(year) %>%
+  summarise(
+    `Believing, yes/no only (%)`          = weighted_pct(believing, weight),
+    `Believing, "don't know" = "no" (%)`  =
+      100 * sum(weight * (believing %in% 1)) / sum(weight * (!is.na(believing) | dk_believing)),
+    .groups = "drop"
+  )
+kable(dk_sensitivity, digits = 1)
+```
+
+```{r interpretation-numbers, echo=FALSE}
+first <- by_wave %>% filter(year == min(year))
+last  <- by_wave %>% filter(year == max(year))
+```
+
+**1. All three dimensions are declining, but at different speeds.** Between `r first$year` and `r last$year`, the share of people who believe in God fell from `r round(first$believing)` % to `r round(last$believing)` %. Belonging to a denomination dropped from `r round(first$belonging)` % to `r round(last$belonging)` %, and attending services at least once a month from `r round(first$practice)` % to `r round(last$practice)` %. Practice has the lowest level and the largest relative decline (it fell to about a third). This fits the classic sequence of secularisation: people first stop going to church, while belief and formal membership hold on longer.
+
+**2. "Believing without belonging" is gradually disappearing.** In 1990–2012 a noticeable share of the Dutch (13–18 %) believed in God but did not belong to any church. Grace Davie called this *believing without belonging*. By 2022 this group had shrunk to about 6 %, and the believing and belonging lines had almost converged. At the same time, among church members the share of non-believers rose from about 5 % (1981) to 17 % (2022). So in 2022 belonging is increasingly a cultural identity without belief. Belief "outside the church" does not seem to move into new forms; it is simply declining.
+
+**3. Generational replacement is an important mechanism, but not the only one.** In every wave the cohorts line up like "steps": older cohorts are more religious than younger ones (Chart 3). For **belonging**, the level within cohorts is relatively stable (for example, the 1940–1959 cohort: 49 % in 1990 and 48 % in 2022), so its overall decline is explained mainly by generational replacement. **Believing**, however, also falls within cohorts: in the same 1940–1959 cohort it went from 65 % in 1981 to 47 % in 2022. So there is also a period effect: people lose their belief over the course of their lives. This matters for the forecast, because a model that only accounts for generational replacement will underestimate the decline in believing.
+
+**4. The youngest are not the least religious in terms of practice.** The 1980–1999 cohort has a slightly higher level of attendance than the 1960–1979 cohort (for example, 16 % vs 13 % in 2017). A possible explanation is a larger share of young people with a migration background (Muslims, migrant Christians). This is a hypothesis worth testing via denomination at the next stages.
+
+**5. Survey mode and "don't know".** In 2017, when both modes ran in parallel, believing and belonging barely differed between online and face-to-face interviews. Practice was about 3 percentage points lower online (see the table in 7.1). So the switch to online surveys has a noticeable effect only on practice. "Don't know" matters more: in the 2022 online questionnaire 11.5 % gave this answer. If these are counted as "no", believing in 2022 is about 34 % instead of 38 % (table (b) above). The sharp drop in belonging in 2012 followed by a "recovery" is most likely related to the WVS6 methodology (online panel, no weights, different question format) rather than real change.
+
+**6. Limitations.** The "before 1940" cohort in 2022 and the "2000–2019" cohort have fewer than 50 respondents, so their values are unreliable. There are no weights for 2012. The format of the belonging question differs between EVS and WVS. These limitations should be stated explicitly in the final report and taken into account in the forecast range.
