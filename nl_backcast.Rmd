@@ -1,0 +1,473 @@
+---
+title: "Religion in the Netherlands: self-test of the forecasting model (back-cast)"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 9, fig.height = 5.5, dpi = 120)
+```
+
+# What this notebook does
+
+This is the third task: **a self-test (back-cast)**. We "hide" the latest survey wave (2022) from the model, train it on the earlier waves with the same method as in the second task, "forecast" 2022, and compare the forecast with the actual data.
+
+The notebook continues the previous two: it takes the cleaned data `output/nl_harmonised_microdata.rds` from the first task and the same forecasting functions from the second. Object and function names are kept. **The model is not changed:** we only train it on a smaller dataset.
+
+**How to run:** first run `nl_religion_cohorts.Rmd` so that the `output/` folder exists. Then open this file in RStudio and click **Knit**.
+
+# Block 1. Packages, data and functions from the previous tasks
+
+```{r packages}
+library(dplyr)
+library(tidyr)
+library(readr)
+library(ggplot2)
+library(knitr)
+library(MASS, include.only = "mvrnorm")
+
+nl <- readRDS("output/nl_harmonised_microdata.rds") %>%
+  mutate(age = year - birth_year)
+
+dimensions <- c("believing", "belonging", "practice")
+
+# ---- Function from the first task ----
+weighted_pct <- function(x, w) {
+  ok <- !is.na(x)
+  100 * sum(x[ok] * w[ok]) / sum(w[ok])
+}
+
+# ---- Functions from the second task (unchanged) ----
+fit_cohort_model <- function(data, dimension, train_years) {
+  train <- data %>% filter(year %in% train_years, !is.na(.data[[dimension]]))
+  formula <- as.formula(paste(dimension, "~ birth_year + year"))
+  glm(formula, data = train, weights = weight, family = quasibinomial)
+}
+
+make_population <- function(data, base_year, target) {
+  data %>%
+    filter(year == base_year, !is.na(age)) %>%
+    transmute(age, weight, birth_year = target - age, year = target)
+}
+
+predict_share <- function(model, population, period_year = NULL) {
+  newdata <- population
+  if (!is.null(period_year)) newdata$year <- period_year
+  p <- predict(model, newdata = newdata, type = "response")
+  100 * sum(p * newdata$weight) / sum(newdata$weight)
+}
+
+wave_sigma <- function(model, data, dimension, train_years) {
+  agg <- data %>%
+    filter(year %in% train_years, !is.na(.data[[dimension]])) %>%
+    mutate(p = predict(model, newdata = ., type = "response")) %>%
+    group_by(year) %>%
+    summarise(obs = weighted.mean(.data[[dimension]], weight),
+              fit = weighted.mean(p, weight), .groups = "drop")
+  resid <- qlogis(agg$obs) - qlogis(agg$fit)
+  df    <- nrow(agg) - length(coef(model))
+  list(sigma = sqrt(sum(resid^2) / df), df = df)
+}
+
+simulate_interval <- function(model, population, sigma, df, n_sim = 5000, level = 0.95,
+                              seed = 2036) {
+  set.seed(seed)
+  betas <- mvrnorm(n_sim, mu = coef(model), Sigma = vcov(model))
+  X     <- model.matrix(~ birth_year + year, data = population)
+  w     <- population$weight
+  share <- apply(betas, 1, function(b) sum(plogis(X %*% b) * w) / sum(w))
+  noisy <- plogis(qlogis(share) + sigma * rt(n_sim, df))
+  alpha <- (1 - level) / 2
+  100 * quantile(noisy, c(alpha, 1 - alpha))
+}
+```
+
+**What this block does.** Loads the data and reproduces the second task's functions without any changes. This way the back-cast tests **exactly the model** used for the 2036 forecast.
+
+**How it works.** The functions are described in the second task's notebook. In short: `fit_cohort_model()` fits the logistic regression "indicator ~ year of birth + survey year"; `make_population()` takes the age structure from the latest available wave and recalculates years of birth for the target year; `predict_share()` calculates the predicted share; `wave_sigma()` and `simulate_interval()` build the 95 % prediction interval.
+
+# Block 2. Splitting the data into training and test sets
+
+```{r split}
+# All available waves for the Netherlands
+all_years <- sort(unique(nl$year))
+all_years
+
+# The test wave is the latest available one
+test_year   <- max(all_years)                      # 2022
+train_years <- all_years[all_years < test_year]    # 1981–2017
+
+# Physically split the data into two separate tables
+train_data <- nl %>% filter(year %in% train_years)
+test_data  <- nl %>% filter(year == test_year)
+
+# Checks against data leakage:
+stopifnot(!(test_year %in% train_data$year))        # the test wave is not among the training waves
+stopifnot(nrow(train_data) + nrow(test_data) == nrow(nl))
+
+tibble(`Set` = c("Training", "Test"),
+       `Waves` = c(paste(train_years, collapse = ", "), test_year),
+       `Respondents` = c(nrow(train_data), nrow(test_data)))
+```
+
+**What this block does.** Identifies all waves, sets aside the latest one (2022) as the test wave, and creates two separate tables: `train_data` and `test_data`.
+
+**Why this split.**
+
+- **We are testing a forecast forward in time.** In the second task the model forecasts the future, so the test should mimic the same situation: the model knows only the past and has to "guess" the next wave. A random split of respondents (as in machine learning) is not suitable here, because the model would see data from the very year it is predicting.
+- **2022 is the most recent wave and the closest to 2036.** It was conducted online, like future surveys, so the test is as close as possible to the real forecasting conditions.
+
+**How we prevent data leakage.** Every function receives only `train_data`. Specifically:
+
+1. The model coefficients are estimated only on the 1981–2017 waves.
+2. The population structure for 2022 is built from the **2017 age structure** (the last training wave), not from the actual 2022 sample.
+3. The spread of wave-to-wave fluctuations (`wave_sigma`) is calculated only on the training waves.
+4. The "fast" scenario uses the 2008–2017 window, not 2008–2022.
+5. The actual 2022 values are calculated **only in Block 4**, after the forecast has been made.
+6. The method, variables and parameters (95 % level, `seed`, 5,000 simulations) are taken from the second task and were **not tuned** to 2022.
+
+`stopifnot()` stops the code with an error if a condition is false. In other words, it is an automatic check that the test wave has not slipped into the training data.
+
+# Block 3. Model on the training data and forecast for 2022
+
+```{r backcast-forecast}
+# A "2022 population" built from the 2017 age structure
+pop_test <- make_population(train_data, base_year = max(train_years), target = test_year)
+
+recent_train_years <- train_years[train_years >= 2008]   # 2008, 2012, 2017
+
+backcast <- bind_rows(lapply(dimensions, function(d) {
+  model        <- fit_cohort_model(train_data, d, train_years)
+  ws           <- wave_sigma(model, train_data, d, train_years)
+  pi           <- simulate_interval(model, pop_test, ws$sigma, ws$df)
+  recent_model <- fit_cohort_model(train_data, d, recent_train_years)
+  base         <- predict_share(model, pop_test)
+  tibble(
+    dimension = d,
+    predicted = base,
+    lower     = pi[1],
+    upper     = pi[2],
+    slow      = predict_share(model, pop_test, period_year = max(train_years)),
+    fast      = min(base, predict_share(recent_model, pop_test)),
+    `Cohort: β/10 yrs` = 10 * coef(model)["birth_year"],
+    `Period: β/10 yrs` = 10 * coef(model)["year"],
+    df_interval        = ws$df
+  )
+}))
+
+kable(backcast, digits = 2)
+```
+
+**What this block does.** For each dimension, trains the model only on 1981–2017 and forecasts the 2022 share: the central value, the bounds of the 95 % interval and, in addition, the scenarios.
+
+**How it works.** The `lapply()` loop over the three dimensions repeats the same steps as in the second task, but with `train_data` instead of `nl` and with 2022 as the target year instead of 2036. The forecast horizon is 5 years (2017 → 2022). The interval has 3 degrees of freedom here (6 waves − 3 parameters) rather than 4 as in the second task, so it is slightly wider.
+
+# Block 4. Comparison with the actual 2022 data
+
+```{r compare}
+# Only NOW do we calculate the actual values of the test wave
+actual <- tibble(
+  dimension = dimensions,
+  actual    = sapply(dimensions, function(d) weighted_pct(test_data[[d]], test_data$weight))
+)
+
+results <- backcast %>%
+  dplyr::select(dimension, predicted, lower, upper, slow, fast) %>%
+  left_join(actual, by = "dimension") %>%
+  mutate(
+    error      = predicted - actual,          # Error = forecast − actual
+    abs_error  = abs(error),                  # Absolute error
+    within     = actual >= lower & actual <= upper,
+    direction  = ifelse(error > 0, "overestimates", "underestimates"),
+    within_scenarios = actual >= pmin(fast, slow) & actual <= pmax(fast, slow)
+  )
+
+summary_backcast <- results %>%
+  transmute(
+    Dimension                          = tools::toTitleCase(dimension),
+    `Test wave`                        = test_year,
+    `Actual value (%)`                 = round(actual, 1),
+    `Predicted value (%)`              = round(predicted, 1),
+    `Lower bound (%)`                  = round(lower, 1),
+    `Upper bound (%)`                  = round(upper, 1),
+    `Error (percentage points)`        = round(error, 1),
+    `Absolute error (percentage points)` = round(abs_error, 1),
+    `Within forecast range (Yes/No)`   = ifelse(within, "Yes", "No"),
+    `Model vs religiosity level`       = direction
+  )
+
+kable(summary_backcast)
+write_csv(summary_backcast, "output/backcast_2022_summary.csv")
+```
+
+**What this block does.** Only now calculates the actual 2022 shares (in the same way as in the first task) and compares them with the forecast.
+
+**How it works.** `left_join()` attaches the actual values to the forecasts. The logical condition `actual >= lower & actual <= upper` gives `TRUE` if the actual value falls within the prediction interval. `ifelse()` turns the sign of the error into words: a positive error means the model **overestimated** religiosity, i.e. underestimated the pace of secularisation; a negative error means the opposite.
+
+We additionally check whether the actual value falls within the **scenario** range (from the "fast" to the "slow" scenario):
+
+```{r scenario-check}
+kable(results %>% dplyr::select(dimension, actual, fast, predicted, slow, within_scenarios),
+      digits = 1,
+      col.names = c("Dimension", "Actual (%)", "Fast (%)", "Baseline (%)",
+                    "Slow (%)", "Actual within scenario range"))
+```
+
+# Block 5. Accuracy measures
+
+Let $\hat{y}_k$ be the forecast, $y_k$ the actual value, and $K$ the number of forecasts (here $K = 3$: three dimensions).
+
+| Measure | Formula | What it means in plain words |
+|---|---|---|
+| **Error** | $e_k = \hat{y}_k - y_k$ | how many percentage points the forecast is above (+) or below (−) the actual value |
+| **Absolute Error (AE)** | $\lvert e_k \rvert$ | how far off the forecast was, regardless of direction |
+| **MAE** | $\frac{1}{K}\sum_k \lvert e_k \rvert$ | the average error in percentage points |
+| **RMSE** | $\sqrt{\frac{1}{K}\sum_k e_k^2}$ | also an average error, but large errors are "penalised" more; RMSE ≥ MAE, and the bigger the gap between them, the more uneven the errors |
+| **Interval Coverage** | $\frac{1}{K}\sum_k \mathbf{1}[\,L_k \le y_k \le U_k\,]$ | the share of cases where the actual value fell within the prediction interval; for a 95 % interval we expect about 95 % |
+| **Mean Error (bias)** | $\frac{1}{K}\sum_k e_k$ | the average shift: whether the model systematically overestimates (+) or underestimates (−) |
+
+```{r metrics}
+accuracy_metrics <- function(res) {
+  tibble(
+    `Number of forecasts`   = nrow(res),
+    `MAE (pp)`              = mean(abs(res$error)),
+    `RMSE (pp)`             = sqrt(mean(res$error^2)),
+    `Mean error (pp)`       = mean(res$error),
+    `Interval coverage (%)` = 100 * mean(res$within)
+  )
+}
+
+metrics_main <- accuracy_metrics(results)
+kable(metrics_main, digits = 2)
+write_csv(metrics_main, "output/backcast_2022_metrics.csv")
+```
+
+**How it works.** The `accuracy_metrics()` function takes a table of errors and calculates all the measures using the formulas above. `mean()` of the logical variable `within` gives the share of `TRUE`. The function is kept separate so it can also be applied to the rolling check in Block 6.
+
+**Important caveat.** Only **one test wave** is checked here. MAE and RMSE across three dimensions are summary error measures for a single year, not a full assessment of the model's accuracy over different periods. Likewise, coverage of "3 out of 3" or "2 out of 3" on three points says little about whether the interval really has 95 % coverage. That is why a rolling check is added in Block 6.
+
+# Block 6. Additional check: rolling-origin validation
+
+We repeat the same procedure for several historical points. For each forecast the model sees **only earlier waves**.
+
+**How many waves are needed.** The model has 3 parameters, and estimating the wave-to-wave fluctuations also requires residual degrees of freedom (waves − 3 ≥ 1). So the training set must contain at least 4 waves. This gives the following checks:
+
+| Training waves | Test wave | Horizon |
+|---|---|---|
+| 1981–2008 (4 waves) | 2012 | 4 years |
+| 1981–2012 (5 waves) | 2017 | 5 years |
+| 1981–2017 (6 waves) | 2022 | 5 years (main check) |
+| 1981–2008 (4 waves) | 2022 | **14 years**, the same horizon as 2022 → 2036 |
+
+The last check is especially valuable: it shows how the model performs over a horizon equal to that of our 2036 forecast.
+
+```{r rolling}
+# One function for any "training years -> test year" pair
+run_backcast <- function(train_years_k, test_year_k) {
+  train_k <- nl %>% filter(year %in% train_years_k)
+  test_k  <- nl %>% filter(year == test_year_k)
+  stopifnot(!(test_year_k %in% train_k$year))               # leakage guard
+  pop_k   <- make_population(train_k, max(train_years_k), test_year_k)
+  bind_rows(lapply(dimensions, function(d) {
+    model <- fit_cohort_model(train_k, d, train_years_k)
+    ws    <- wave_sigma(model, train_k, d, train_years_k)
+    pi    <- simulate_interval(model, pop_k, ws$sigma, ws$df)
+    tibble(dimension = d,
+           train     = paste(min(train_years_k), max(train_years_k), sep = "–"),
+           test      = test_year_k,
+           horizon   = test_year_k - max(train_years_k),
+           df        = ws$df,
+           predicted = predict_share(model, pop_k),
+           lower     = pi[1], upper = pi[2],
+           actual    = weighted_pct(test_k[[d]], test_k$weight))
+  })) %>%
+    mutate(error = predicted - actual, within = actual >= lower & actual <= upper)
+}
+
+rolling <- bind_rows(
+  run_backcast(all_years[all_years <= 2008], 2012),
+  run_backcast(all_years[all_years <= 2012], 2017),
+  run_backcast(all_years[all_years <= 2017], 2022)
+)
+long_horizon <- run_backcast(all_years[all_years <= 2008], 2022)
+
+kable(bind_rows(rolling, long_horizon) %>%
+        mutate(across(c(predicted, lower, upper, actual, error), ~ round(.x, 1))),
+      col.names = c("Dimension", "Training", "Test", "Horizon", "df", "Forecast (%)",
+                    "Lower (%)", "Upper (%)", "Actual (%)", "Error (pp)", "Within range"))
+
+rolling_metrics <- bind_rows(
+  accuracy_metrics(rolling)      %>% mutate(`Check` = "Rolling: 2012, 2017, 2022 (horizon 4–5 yrs)"),
+  accuracy_metrics(long_horizon) %>% mutate(`Check` = "Long horizon: 2008 → 2022 (14 yrs)")
+) %>% relocate(`Check`)
+kable(rolling_metrics, digits = 2)
+
+write_csv(bind_rows(rolling, long_horizon), "output/backcast_rolling.csv")
+```
+
+**What this block does.** The `run_backcast()` function repeats the entire back-cast procedure for any training years and test year. We apply it to three test waves (2012, 2017, 2022) and to the long horizon 2008 → 2022.
+
+**How it works.** Inside the function the data are split afresh into `train_k` and `test_k` each time, and `stopifnot()` checks that there is no leakage. `relocate()` moves a column to the front of the table.
+
+**Caveat about the intervals.** When there are only 4 training waves, just **1 degree of freedom** is left for estimating wave-to-wave fluctuations. A Student's t distribution with df = 1 has very "heavy tails", so the intervals become extremely wide (almost 0–100 %) and **uninformative**. The coverage of these intervals should therefore not be taken as evidence of model quality. Here the main information comes from the errors of the central forecast.
+
+# Block 7. Charts
+
+```{r plot-bars}
+# Chart 1. Actual and forecast values for 2022
+bars <- results %>%
+  dplyr::select(dimension, actual, predicted, lower, upper) %>%
+  pivot_longer(c(actual, predicted), names_to = "type", values_to = "pct") %>%
+  mutate(type = recode(type, actual = "Actual 2022", predicted = "Forecast (model 1981–2017)"),
+         # forecast bar on the left, actual bar on the right
+         type = factor(type, levels = c("Forecast (model 1981–2017)", "Actual 2022")))
+
+p1 <- ggplot(bars, aes(x = dimension, y = pct, fill = type)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+  geom_errorbar(data = filter(bars, type != "Actual 2022"),
+                aes(ymin = lower, ymax = upper),
+                position = position_nudge(x = -0.2), width = 0.15) +
+  geom_text(aes(label = round(pct, 1)), position = position_dodge(width = 0.8),
+            vjust = -0.5, size = 3.2) +
+  scale_fill_manual(values = c("Actual 2022" = "grey30",
+                               "Forecast (model 1981–2017)" = "steelblue")) +
+  scale_y_continuous(limits = c(0, 60)) +
+  labs(title = "Back-cast 2022: actual vs forecast",
+       subtitle = "Vertical lines = 95% prediction interval",
+       x = NULL, y = "%", fill = NULL) +
+  theme_minimal() + theme(legend.position = "bottom")
+p1
+ggsave("output/backcast_plot1_bars.png", p1, width = 8, height = 5.5, dpi = 150)
+```
+
+```{r plot-history, fig.height=5}
+# Chart 2. Historical trends: training data, forecast and actual value of the test wave
+history <- nl %>%
+  group_by(year) %>%
+  summarise(across(all_of(dimensions), ~ weighted_pct(.x, weight)), .groups = "drop") %>%
+  pivot_longer(all_of(dimensions), names_to = "dimension", values_to = "pct")
+
+train_points <- filter(history, year %in% train_years)
+test_actual  <- filter(history, year == test_year)
+
+p2 <- ggplot() +
+  geom_line(data = train_points, aes(year, pct), linewidth = 1) +
+  geom_point(data = train_points, aes(year, pct, colour = "Training data (1981–2017)"), size = 2.2) +
+  geom_errorbar(data = results, aes(x = test_year, ymin = lower, ymax = upper),
+                width = 1.2, colour = "steelblue") +
+  geom_point(data = results, aes(test_year, predicted, colour = "Forecast 2022"),
+             size = 3.2, shape = 17) +
+  geom_point(data = test_actual, aes(year, pct, colour = "Actual 2022"), size = 3.2) +
+  facet_wrap(~ dimension) +
+  scale_colour_manual(values = c("Training data (1981–2017)" = "black",
+                                 "Forecast 2022" = "steelblue",
+                                 "Actual 2022" = "firebrick")) +
+  scale_y_continuous(limits = c(0, 80)) +
+  labs(title = "Historical trends and back-cast of the 2022 test wave",
+       x = "Year", y = "%", colour = NULL) +
+  theme_minimal() + theme(legend.position = "bottom")
+p2
+ggsave("output/backcast_plot2_history.png", p2, width = 10, height = 5, dpi = 150)
+```
+
+```{r plot-intervals}
+# Chart 3. Prediction intervals and actual values
+p3 <- ggplot(results, aes(y = dimension)) +
+  geom_errorbarh(aes(xmin = lower, xmax = upper), height = 0.25, colour = "steelblue",
+                 linewidth = 1) +
+  geom_point(aes(x = predicted, shape = "Forecast", colour = "Forecast"), size = 3) +
+  geom_point(aes(x = actual, shape = "Actual 2022", colour = "Actual 2022"), size = 3.5) +
+  scale_shape_manual(values = c("Forecast" = 17, "Actual 2022" = 16)) +
+  scale_colour_manual(values = c("Forecast" = "steelblue", "Actual 2022" = "firebrick")) +
+  scale_x_continuous(limits = c(0, 60)) +
+  labs(title = "Back-cast 95% prediction intervals and actual 2022 values",
+       x = "%", y = NULL, shape = NULL, colour = NULL) +
+  theme_minimal() + theme(legend.position = "bottom")
+p3
+ggsave("output/backcast_plot3_intervals.png", p3, width = 8, height = 4.5, dpi = 150)
+```
+
+```{r plot-errors}
+# Chart 4. Absolute errors by dimension
+p4 <- ggplot(results, aes(x = dimension, y = abs_error, fill = direction)) +
+  geom_col(width = 0.6) +
+  geom_text(aes(label = paste0(round(abs_error, 1), " pp")), vjust = -0.5, size = 3.5) +
+  geom_hline(yintercept = metrics_main$`MAE (pp)`, linetype = "dashed") +
+  annotate("text", x = 0.6, y = metrics_main$`MAE (pp)`, vjust = -0.5, hjust = 0,
+           label = paste0("MAE = ", round(metrics_main$`MAE (pp)`, 1)), size = 3.2) +
+  scale_fill_manual(values = c("overestimates" = "darkorange", "underestimates" = "purple")) +
+  labs(title = "Absolute error of the 2022 back-cast by dimension",
+       x = NULL, y = "Absolute error (pp)", fill = "Model vs religiosity level") +
+  theme_minimal() + theme(legend.position = "bottom")
+p4
+ggsave("output/backcast_plot4_abs_errors.png", p4, width = 8, height = 5, dpi = 150)
+```
+
+```{r plot-rolling}
+# Chart 5 (additional). Errors of the rolling check and the long horizon
+p5 <- bind_rows(rolling, long_horizon) %>%
+  mutate(label = paste0(train, " → ", test, " (", horizon, " yrs)"),
+         label = factor(label, levels = unique(label))) %>%   # same order as in the table
+  ggplot(aes(x = label, y = error, fill = dimension)) +
+  geom_col(position = "dodge") +
+  geom_hline(yintercept = 0) +
+  labs(title = "Forecast errors (forecast − actual) for different test points",
+       subtitle = "Positive value: the model overestimated religiosity (underestimated secularisation)",
+       x = "Training → test (horizon)", y = "Error (pp)", fill = "Dimension") +
+  theme_minimal() + theme(axis.text.x = element_text(angle = 15, hjust = 1))
+p5
+ggsave("output/backcast_plot5_rolling.png", p5, width = 9, height = 5, dpi = 150)
+```
+
+**What these blocks do.** Build the four required charts (actual/forecast bars, historical trends, intervals, absolute errors) and one additional chart (errors of the rolling check).
+
+**How ggplot2 works.**
+- `geom_col()` draws bars, and `position_dodge()` places them side by side.
+- `geom_errorbar()` and `geom_errorbarh()` draw vertical and horizontal interval "whiskers".
+- `shape = 17` is a triangle, `16` is a circle.
+- `scale_*_manual()` sets colours and shapes manually.
+- `geom_hline()` draws a horizontal line (here, the MAE level and zero).
+- `recode()` renames the values of a variable.
+
+# Block 8. Interpretation of the results
+
+```{r interp, echo=FALSE}
+r  <- results %>% mutate(across(c(actual, predicted, lower, upper, error, abs_error), ~ round(.x, 1)))
+v  <- function(d, col) r[[col]][r$dimension == d]
+best  <- r$dimension[which.min(r$abs_error)]
+worst <- r$dimension[which.max(r$abs_error)]
+lh <- long_horizon %>% mutate(across(c(predicted, actual, error), ~ round(.x, 1)))
+lv <- function(d, col) lh[[col]][lh$dimension == d]
+```
+
+**1. How close the forecast is to the actual values.** The model trained on 1981–2017 gave the following forecasts for 2022: believing `r v("believing","predicted")` % (actual `r v("believing","actual")` %), belonging `r v("belonging","predicted")` % (actual `r v("belonging","actual")` %), practice `r v("practice","predicted")` % (actual `r v("practice","actual")` %). The mean absolute error (MAE) is `r round(metrics_main[["MAE (pp)"]], 1)` pp, and the RMSE is `r round(metrics_main[["RMSE (pp)"]], 1)` pp. The RMSE is larger than the MAE, meaning the errors are uneven: most of the total error comes from one dimension.
+
+**2. Most and least accurate dimension.** The model forecast **`r best`** most accurately (error `r v(best, "abs_error")` pp), and the largest error is for **`r worst`** (`r v(worst, "abs_error")` pp). For belonging the model underestimated the level: it extended the downward trend of 1981–2017 (including the 2012 "dip"), whereas in 2022 belonging actually stayed at its 2017 level. This is the same dimension for which the statistical interval is widest and for which the period effect was already the weakest in the second task.
+
+**3. Is there a systematic bias?** In the main check the errors have different signs: believing and practice are slightly overestimated and belonging is underestimated, so the mean error is close to zero. However, the rolling check and the long horizon reveal a pattern: **for believing and practice the errors are almost always positive**. The model tends to overestimate religiosity, i.e. to underestimate the pace of secularisation. Over the 14-year horizon (2008 → 2022), believing was overestimated by `r lv("believing","error")` pp (forecast `r lv("believing","predicted")` %, actual `r lv("believing","actual")` %). This means the decline in belief accelerated after 2008, and a linear trend estimated on older data could not "know" this.
+
+**4. Do actual values fall within the forecast range?** In the main check all three actual values fell within the 95 % intervals (coverage `r round(metrics_main[["Interval coverage (%)"]])` %). But the intervals are wide (from about ±5–7 pp for practice to −14/+19 pp for belonging), because the model was trained on only 6 waves. A wide interval is easy to "hit", so coverage on its own does not prove accuracy. In the rolling check with 4 training waves the intervals are almost uninformative (see the caveat in Block 6).
+
+**5. What may explain the discrepancies.**
+
+- *Statistical factors:* changes in survey mode (2012 and 2022 online, 2017 mixed); no weights in WVS 2012; a different format of the belonging question in EVS and WVS; sampling error (about ±2 pp per wave); the assumption of a linear trend on the logit scale.
+- *Possible sociological factors* (the data do not test them; these are hypotheses): faster secularisation after 2008 (publicity around church scandals, church closures, changes in everyday life); migration, which may sustain religious affiliation among the young and stabilise belonging; the COVID-19 pandemic, which immediately before the 2022 wave may have changed habits of attending services.
+
+**6. Can we trust the 2036 forecast?** The back-cast shows that over a 5-year horizon the model is off by a few percentage points on average, and the actual values fall within its intervals. This supports the view that the method **works reasonably**. But there are three important caveats:
+
+- The horizon of the 2036 forecast is **14 years**, almost three times longer than in the main check. Over such a horizon (2008 → 2022) the error for believing was much larger, and the model overestimated belief.
+- A successful forecast of one wave **does not guarantee** accuracy for 2036: changes may occur in the future that did not happen in the past.
+- The systematic overestimation of believing and practice means that **the 2036 baseline forecast for these dimensions is probably on the optimistic side** with respect to religiosity. The "fast secularisation" scenario from the second task should therefore be taken seriously, not as an extreme case.
+
+**7. Limitations of the check.**
+
+1. **Only one main test wave** and 3–4 test points in total. MAE and RMSE across three dimensions of a single year are summary measures, not a full assessment of accuracy over different periods.
+2. **Hidden method choice.** The method was chosen in the second task when the 2022 data were already known. We did not tune the model to 2022, but the influence of knowing these data cannot be fully ruled out.
+3. **The small number of training waves** makes the estimate of wave-to-wave fluctuations imprecise, and the intervals very wide for the early test points.
+4. **Different data sources** (EVS and WVS) and different survey modes between the training and test waves. Part of the error may stem from measurement rather than from the model.
+5. **The population of the test year** is built from the 2017 age structure. This prevents leakage, but adds a small error of its own.
